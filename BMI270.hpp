@@ -432,16 +432,21 @@ class BMI270
     // 1) SPI 模式选择：先读一次寄存器（结果丢弃），切换到 SPI 模式
     (void)ReadSingle(REG_CHIP_ID);
 
-    // 2) 关闭高级省电模式（只改 bit0，避免破坏其他位）
+    // 2) 关闭高级省电模式（只改 bit0，避免破坏其他位），写后等待 >=450 us 再回读
     uint8_t pwr_conf = ReadSingle(REG_PWR_CONF);
     pwr_conf &= ~0x01u;  // adv_power_save = 0
-    if (!WriteSingle(REG_PWR_CONF, pwr_conf))
+    WriteNoVerify(REG_PWR_CONF, pwr_conf);
+    // 等待不少于 450 us（取 1 ms）再校验 PWR_CONF 并继续后续 SPI 通信
+    LibXR::Thread::Sleep(1);
+    uint8_t pwr_rb = ReadSingle(REG_PWR_CONF);
+    if (pwr_rb != pwr_conf)
     {
+      XR_LOG_WARN("BMI270: PWR_CONF verify failed, got=0x%02X exp=0x%02X",
+                  pwr_rb, pwr_conf);
       return false;
     }
 
-    // 3) 等待不少于 450 us，取 1 ms
-    LibXR::Thread::Sleep(1);
+    // 3) 确认通信正常
 
     // 4) 再读一次 CHIP_ID 确认通信正常
     if (ReadSingle(REG_CHIP_ID) != 0x24)
@@ -549,6 +554,7 @@ class BMI270
       {
         return true;
       }
+      LibXR::Thread::Sleep(1);
     }
     XR_LOG_WARN("BMI270: write verify failed, reg=0x%02X", reg);
     return false;
