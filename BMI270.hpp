@@ -9,19 +9,24 @@ depends: []
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 #include "Eigen/Core"
 #include "database.hpp"
 #include "gpio.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "pid.hpp"
 #include "pwm.hpp"
 #include "ramfs.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
+#include "timebase.hpp"
+#include "timer.hpp"
 #include "transform.hpp"
 
 /**
@@ -251,16 +256,18 @@ class BMI270
             LibXR::Topic::CreateTopic<decltype(gyro_data_)>(param.gyro_topic_name)),
         topic_accl_(
             LibXR::Topic::CreateTopic<decltype(accl_data_)>(param.accl_topic_name)),
-        cs_(std::addressof(cs)),
         int1_(std::addressof(int1)),
-        spi_(std::addressof(spi)),
+        spi_dev_(spi.RegisterDevice(&cs, false)),
+        sync_spi_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite,
+                                     std::chrono::milliseconds{kSpiTimeoutMs})),
+        sync_spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
         pwm_(std::addressof(pwm)),
-        op_spi_(sem_spi_),
         cmd_file_(LibXR::RamFS::CreateFile("bmi270", CommandFunc, this)),
         gyro_bias_key_(database, "bmi270_gyro_bias",
                        Eigen::Matrix<float, 3, 1>(0.0f, 0.0f, 0.0f))
   {
     ramfs.Add(cmd_file_);
+    cs.Write(true);
 
     // 配置数据就绪中断引脚
     int1_->DisableInterrupt();
@@ -324,9 +331,34 @@ class BMI270
    */
   void WriteBurst(uint8_t reg, const uint8_t* data, size_t len)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, LibXR::ConstRawData(data, len), op_spi_);
-    cs_->Write(true);
+    const uint8_t hdr = static_cast<uint8_t>(reg & 0x7Fu);
+    if (len <= 32U)
+    {
+      uint8_t tx[33];
+      tx[0] = hdr;
+      if (len > 0U && data != nullptr)
+      {
+        std::memcpy(tx + 1, data, len);
+      }
+      (void)sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, len + 1U));
+      return;
+    }
+    auto guard = sync_spi_lock_();
+    if (guard.Error() != LibXR::ErrorCode::OK)
+    {
+      return;
+    }
+    if (spi_dev_.Select(guard.GetLock()) != LibXR::ErrorCode::OK)
+    {
+      return;
+    }
+    const auto ans =
+        sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(&hdr, 1U), guard.GetLock());
+    if (ans == LibXR::ErrorCode::OK && len > 0U && data != nullptr)
+    {
+      (void)sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(data, len), guard.GetLock());
+    }
+    (void)spi_dev_.Deselect(guard.GetLock());
   }
 
   /**
@@ -366,10 +398,9 @@ class BMI270
       };
 
       // 2) 写 INIT_ADDR_0 / INIT_ADDR_1（起始寄存器 0x5B，连续两字节）
-      cs_->Write(false);
-      uint8_t hdr_addr = static_cast<uint8_t>(REG_INIT_ADDR_0 & 0x7F);  // 确保 MSB=0
-      spi_->MemWrite(hdr_addr, LibXR::ConstRawData(addr2, 2), op_spi_);
-      cs_->Write(true);
+      const uint8_t tx_addr[3] = {static_cast<uint8_t>(REG_INIT_ADDR_0 & 0x7Fu),
+                                  addr2[0], addr2[1]};
+      (void)sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx_addr, sizeof(tx_addr)));
 
       // 3) 把本块数据写进 INIT_DATA(0x5E)
       WriteBurst(REG_INIT_DATA, &BMI270_CONFIG_FILE[off], n);
@@ -432,16 +463,21 @@ class BMI270
     // 1) SPI 模式选择：先读一次寄存器（结果丢弃），切换到 SPI 模式
     (void)ReadSingle(REG_CHIP_ID);
 
-    // 2) 关闭高级省电模式（只改 bit0，避免破坏其他位）
+    // 2) 关闭高级省电模式（只改 bit0，避免破坏其他位），写后等待 >=450 us 再回读
     uint8_t pwr_conf = ReadSingle(REG_PWR_CONF);
     pwr_conf &= ~0x01u;  // adv_power_save = 0
-    if (!WriteSingle(REG_PWR_CONF, pwr_conf))
+    WriteNoVerify(REG_PWR_CONF, pwr_conf);
+    // 等待不少于 450 us（取 1 ms）再校验 PWR_CONF 并继续后续 SPI 通信
+    LibXR::Thread::Sleep(1);
+    uint8_t pwr_rb = ReadSingle(REG_PWR_CONF);
+    if (pwr_rb != pwr_conf)
     {
+      XR_LOG_WARN("BMI270: PWR_CONF verify failed, got=0x%02X exp=0x%02X",
+                  pwr_rb, pwr_conf);
       return false;
     }
 
-    // 3) 等待不少于 450 us，取 1 ms
-    LibXR::Thread::Sleep(1);
+    // 3) 确认通信正常
 
     // 4) 再读一次 CHIP_ID 确认通信正常
     if (ReadSingle(REG_CHIP_ID) != 0x24)
@@ -507,6 +543,7 @@ class BMI270
   // 采样线程：等待 data ready 事件，读取一帧 IMU 数据并发布
   static void ThreadFunc(BMI270* self)
   {
+    bool read_failed = false;
     while (true)
     {
       bool got = (self->new_data_.Wait(100) == LibXR::ErrorCode::OK);
@@ -521,11 +558,19 @@ class BMI270
       }
       if (got)
       {
-        // 一次 burst 读取：dummy(1) + ACC(6) + GYR(6) + TEMP(2)
-        self->ReadBurst(self->REG_DATA_START, self->buffer_, SPI_READ_SIZE + 1);
-        self->Parse();
-        self->topic_accl_.Publish(self->accl_data_);
-        self->topic_gyro_.Publish(self->gyro_data_);
+        // 一次 burst 读取：dummy(1) + ACC..TEMP 区间
+        if (self->ReadBurst(self->REG_DATA_START, self->buffer_, SPI_READ_SIZE + 1))
+        {
+          read_failed = false;
+          self->Parse();
+          self->topic_accl_.Publish(self->accl_data_);
+          self->topic_gyro_.Publish(self->gyro_data_);
+        }
+        else if (!read_failed)
+        {
+          read_failed = true;
+          XR_LOG_WARN("BMI270: burst read failed.");
+        }
       }
     }
   }
@@ -533,9 +578,8 @@ class BMI270
   // 写单个寄存器，不回读（用于只写寄存器，如 REG_CMD）
   void WriteNoVerify(uint8_t reg, uint8_t data)
   {
-    cs_->Write(false);
-    spi_->MemWrite(reg, data, op_spi_);
-    cs_->Write(true);
+    const uint8_t tx[2] = {static_cast<uint8_t>(reg & 0x7Fu), data};
+    (void)sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(tx, sizeof(tx)));
   }
 
   // 写单个寄存器并回读确认，最多写入 WRITE_VERIFY_ATTEMPTS 次；
@@ -549,6 +593,7 @@ class BMI270
       {
         return true;
       }
+      LibXR::Thread::Sleep(1);
     }
     XR_LOG_WARN("BMI270: write verify failed, reg=0x%02X", reg);
     return false;
@@ -557,19 +602,54 @@ class BMI270
   // 读单个寄存器（BMI270 第 1 字节为 dummy，第 2 字节才是数据）
   uint8_t ReadSingle(uint8_t reg)
   {
-    uint8_t d[2];
-    cs_->Write(false);
-    spi_->MemRead(reg, d, op_spi_);
-    cs_->Write(true);
-    return d[1];
+    const uint8_t tx[3] = {static_cast<uint8_t>(reg | 0x80u), 0x00u, 0x00u};
+    uint8_t rx[3] = {};
+    const auto ans =
+        sync_spi_rw_(LibXR::RawData(rx, sizeof(rx)), LibXR::ConstRawData(tx, sizeof(tx)));
+    return (ans == LibXR::ErrorCode::OK) ? rx[2] : 0u;
   }
 
   // 读多个连续寄存器：out[0] 为 dummy，真正数据从 out[1] 开始
-  void ReadBurst(uint8_t reg, uint8_t* out, uint8_t len)
+  bool ReadBurst(uint8_t reg, uint8_t* out, uint8_t len)
   {
-    cs_->Write(false);
-    spi_->MemRead(reg, {out, len}, op_spi_);
-    cs_->Write(true);
+    if (len == 0U || out == nullptr)
+    {
+      return false;
+    }
+    const uint8_t hdr = static_cast<uint8_t>(reg | 0x80u);
+    if (len <= SPI_READ_SIZE + 1U)
+    {
+      uint8_t tx[SPI_READ_SIZE + 2U] = {};
+      uint8_t rx[SPI_READ_SIZE + 2U] = {};
+      tx[0] = hdr;
+      const size_t total = static_cast<size_t>(len) + 1U;
+      const auto ans =
+          sync_spi_rw_(LibXR::RawData(rx, total), LibXR::ConstRawData(tx, total));
+      if (ans != LibXR::ErrorCode::OK)
+      {
+        return false;
+      }
+      std::memcpy(out, rx + 1U, len);
+      return true;
+    }
+    auto guard = sync_spi_lock_();
+    if (guard.Error() != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    if (spi_dev_.Select(guard.GetLock()) != LibXR::ErrorCode::OK)
+    {
+      return false;
+    }
+    auto ans =
+        sync_spi_rw_(LibXR::RawData{}, LibXR::ConstRawData(&hdr, 1U), guard.GetLock());
+    if (ans == LibXR::ErrorCode::OK)
+    {
+      ans = sync_spi_rw_(LibXR::RawData(out, len), LibXR::ConstRawData{},
+                         guard.GetLock());
+    }
+    (void)spi_dev_.Deselect(guard.GetLock());
+    return ans == LibXR::ErrorCode::OK;
   }
 
   // 解析一帧传感器原始数据，并应用坐标旋转和零偏
@@ -839,13 +919,14 @@ class BMI270
 
   LibXR::Topic topic_gyro_, topic_accl_;
 
-  LibXR::GPIO* cs_ = nullptr;
+  static constexpr uint32_t kSpiTimeoutMs = 20U;
   LibXR::GPIO* int1_ = nullptr;
-  LibXR::SPI* spi_ = nullptr;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_spi_rw_;
+  LibXR::Sync<&LibXR::SPIDevice::Lock> sync_spi_lock_;
   LibXR::PWM* pwm_ = nullptr;
 
-  LibXR::Semaphore sem_spi_, new_data_;
-  LibXR::SPI::OperationRW op_spi_;
+  LibXR::Semaphore new_data_;
 
   LibXR::RamFS::File cmd_file_;
   LibXR::Database::Key<Eigen::Matrix<float, 3, 1>> gyro_bias_key_;
